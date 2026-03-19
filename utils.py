@@ -62,21 +62,6 @@ def _compute_pseudo_from_couplings(couplings):
     return pseudo_labels, conf, argmax_plabels
 
 
-def _compute_text_features(model):
-    prompts = model.prompt_learner()
-    tokenized_prompts = model.tokenized_prompts
-    text_features = model.text_encoder(prompts, tokenized_prompts)
-    text_features = text_features / text_features.norm(dim=-1, keepdim=True)
-    logit_scale = model.logit_scale.exp()
-    return text_features, logit_scale
-
-
-def _compute_image_features(model, images):
-    image_features = model.image_encoder(images.type(model.dtype))
-    image_features_norm = image_features / image_features.norm(dim=-1, keepdim=True)
-    return image_features, image_features_norm
-
-
 def curriculum_structure_aware_PL(features, P, top_percent, L=None,
                                   reg_feat=2., reg_lab=2., temp=1, device=None, version="fast",
                                   reg_e=0.01, reg_sparsity=None):
@@ -103,7 +88,7 @@ def curriculum_structure_aware_PL(features, P, top_percent, L=None,
 def OT_PL(model, eval_loader, num_class, batch_size, feat_dim=512, budget=1.0, sup_label=None,
           reg_feat=0.5, reg_lab=0.5, version="fast", Pmode="out", reg_e=0.01,
           reg_sparsity=None, load_all=True):
-    """Compute OT-based pseudo labels and selection masks for a loader."""
+    """Compute OT-based pseudo labels and selection masks for a loader with Dynamic Meta-Net Routing."""
     model.eval()
 
     all_pseudo_labels = torch.zeros((len(eval_loader.dataset), num_class), dtype=torch.float64).cuda()
@@ -112,27 +97,54 @@ def OT_PL(model, eval_loader, num_class, batch_size, feat_dim=512, budget=1.0, s
     all_selected_mask = torch.zeros((len(eval_loader.dataset)), dtype=torch.bool).cuda()
     all_conf = torch.zeros((len(eval_loader.dataset),), dtype=torch.float64).cuda()
     all_argmax_plabels = torch.zeros((len(eval_loader.dataset),), dtype=torch.int64).cuda()
+    
     if load_all:
         feat_list = []
         out_list = []
         idx_list = []
         label_list = []
 
-    with autocast():
-        text_features, logit_scale = _compute_text_features(model)
-
-    # loading given samples
+    # 【审查员修正】：废弃旧的全局静态文本特征提取逻辑，改为批次级动态生成
     for batch_idx, batch in enumerate(eval_loader):
         inputs = batch["img"]
         labels = batch["label"]
         gt_labels = batch["gttarget"]
         index = batch["index"]
+        
+        # 1. 提取掩码
+        masks = batch.get("mask", None)
 
-        with autocast():
+        with torch.no_grad(), autocast():
             images = inputs.cuda()
-            feat, feat_norm = _compute_image_features(model, images)
-            logits = logit_scale * feat_norm @ text_features.t()
+            if masks is not None:
+                masks = masks.cuda()
+
+            # ==========================================
+            # 2. 视觉支路：提取特征与物理先验
+            if masks is not None:
+                feat, m_enc = model.image_encoder(images.type(model.dtype), mask=masks)
+            else:
+                feat = model.image_encoder(images.type(model.dtype))
+                m_enc = torch.zeros(images.shape[0], 1024, 14, 14, device=images.device, dtype=model.dtype)
+
+            feat_norm = feat / feat.norm(dim=-1, keepdim=True)
+
+            # 3. 文本支路：利用物理先验生成动态 Prompt
+            prompts = model.prompt_learner(m_enc) # [B, K, seq_len, dim]
+            B, K, seq_len, dim = prompts.shape
+            prompts_flat = prompts.view(B * K, seq_len, dim)
+
+            tokenized_prompts_flat = model.tokenized_prompts.unsqueeze(0).expand(B, -1, -1).reshape(B * K, -1)
+
+            text_features = model.text_encoder(prompts_flat, tokenized_prompts_flat)
+            text_features = text_features.view(B, K, -1)
+            text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+
+            # 4. 多模态对齐：计算张量广播点积 Logits
+            logit_scale = model.logit_scale.exp()
+            logits = logit_scale * (feat_norm.unsqueeze(1) * text_features).sum(dim=-1)
             out = logits.softmax(dim=-1)
+            # ==========================================
 
         index = index.cuda()
 

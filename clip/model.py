@@ -5,6 +5,56 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
+# 文件路径: clip/model.py (新增模块定义)
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+class MaskEncoder(nn.Module):
+    """轻量级物理先验编码器 (下采样率: 16)"""
+    def __init__(self):
+        super().__init__()
+        # 输入 Mask_cfar: [B, 1, 224, 224]
+        self.net = nn.Sequential(
+            nn.Conv2d(1, 64, kernel_size=7, stride=2, padding=3, bias=False), # [B, 64, 112, 112]
+            nn.BatchNorm2d(64),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(64, 256, kernel_size=3, stride=2, padding=1, bias=False), # [B, 256, 56, 56]
+            nn.BatchNorm2d(256),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(256, 512, kernel_size=3, stride=2, padding=1, bias=False), # [B, 512, 28, 28]
+            nn.BatchNorm2d(512),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(512, 1024, kernel_size=3, stride=2, padding=1, bias=False), # [B, 1024, 14, 14] (对齐 Layer3)
+            nn.BatchNorm2d(1024),
+            nn.ReLU(inplace=True)
+        )
+
+    def forward(self, x):
+        return self.net(x)
+
+class SAVM(nn.Module):
+    """散射感知视觉特征调制器 (Scattering-Aware Vision Modulator)"""
+    def __init__(self, channels=1024):
+        super().__init__()
+        # 融合 V 和 M_enc (拼接后 channels 翻倍，再通过 1x1 卷积和 3x3 卷积提纯降维)
+        self.adapter = nn.Sequential(
+            nn.Conv2d(channels * 2, channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(channels),
+            nn.ReLU(inplace=True),
+            nn.Conv2d(channels, channels, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm2d(channels)
+        )
+        # 零初始化残差系数 (极度重要：保证模型初始性能完全等于原版 CLIP，不引起梯度爆炸)
+        self.alpha = nn.Parameter(torch.zeros(1))
+
+    def forward(self, v_local, m_enc):
+        # v_local: [B, 1024, 14, 14] | m_enc: [B, 1024, 14, 14]
+        concat_feat = torch.cat([v_local, m_enc], dim=1)  # [B, 2048, 14, 14]
+        adapted = self.adapter(concat_feat)               # [B, 1024, 14, 14]
+        
+        # 残差门控公式
+        return v_local + self.alpha * adapted             # [B, 1024, 14, 14]
 
 
 class Bottleneck(nn.Module):
@@ -91,13 +141,6 @@ class AttentionPool2d(nn.Module):
 
 
 class ModifiedResNet(nn.Module):
-    """
-    A ResNet class that is similar to torchvision's but contains the following changes:
-    - There are now 3 "stem" convolutions as opposed to 1, with an average pool instead of a max pool.
-    - Performs anti-aliasing strided convolutions, where an avgpool is prepended to convolutions with stride > 1
-    - The final pooling layer is a QKV attention instead of an average pool
-    """
-
     def __init__(self, layers, output_dim, heads, input_resolution=224, width=64):
         super().__init__()
         self.output_dim = output_dim
@@ -114,12 +157,20 @@ class ModifiedResNet(nn.Module):
         self.relu = nn.ReLU(inplace=True)
 
         # residual layers
-        self._inplanes = width  # this is a *mutable* variable used during construction
+        self._inplanes = width  
         self.layer1 = self._make_layer(width, layers[0])
         self.layer2 = self._make_layer(width * 2, layers[1], stride=2)
         self.layer3 = self._make_layer(width * 4, layers[2], stride=2)
+        
+        # ==========================================
+        # 【审查员新增】：挂载物理先验模块 (仅这部分参数需要计算梯度)
+        self.mask_encoder = MaskEncoder()
+        self.savm = SAVM(channels=1024) # layer3 输出维度为 1024
+        # ==========================================
+
         self.layer4 = self._make_layer(width * 8, layers[3], stride=2)
 
+        # 【审查员修正】：保留这句！计算 AttentionPool2d 所需的 2048 维度
         embed_dim = width * 32  # the ResNet feature dimension
         self.attnpool = AttentionPool2d(input_resolution // 32, embed_dim, heads, output_dim)
 
@@ -132,7 +183,8 @@ class ModifiedResNet(nn.Module):
 
         return nn.Sequential(*layers)
 
-    def forward(self, x):
+    # 【审查员新增】：修改输入签名，允许传入 mask
+    def forward(self, x, mask=None):
         def stem(x):
             for conv, bn in [(self.conv1, self.bn1), (self.conv2, self.bn2), (self.conv3, self.bn3)]:
                 x = self.relu(bn(conv(x)))
@@ -141,12 +193,28 @@ class ModifiedResNet(nn.Module):
 
         x = x.type(self.conv1.weight.dtype)
         x = stem(x)
-        x = self.layer1(x)
-        x = self.layer2(x)
-        x = self.layer3(x)
-        x = self.layer4(x)
-        x = self.attnpool(x)
+        x = self.layer1(x)  # [B, 256, 56, 56]
+        x = self.layer2(x)  # [B, 512, 28, 28]
+        x = self.layer3(x)  # Feature_clip: [B, 1024, 14, 14]
 
+        m_enc = None
+        # ==========================================
+        # 【审查员新增】：物理先验注入逻辑 (SAVM 调制)
+        if mask is not None:
+            mask = mask.type(self.conv1.weight.dtype)
+            m_enc = self.mask_encoder(mask)    # 掩码高维编码: [B, 1024, 14, 14]
+            x = self.savm(x, m_enc)            # 特征提纯: [B, 1024, 14, 14]
+        # ==========================================
+
+        x = self.layer4(x)  # [B, 2048, 7, 7]
+        x = self.attnpool(x) # 纯净视觉特征 V: [B, 1024]
+
+        # ==========================================
+        # 【审查员新增】：建立跨支路通信桥梁
+        if mask is not None:
+            return x, m_enc
+        # ==========================================
+        
         return x
 
 

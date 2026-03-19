@@ -69,9 +69,8 @@ class TextEncoder(nn.Module):
 
         return x
 
-
 class PromptLearner(nn.Module):
-    """Learnable prompt context tokens for class names."""
+    """Learnable prompt context tokens for class names with Meta-Net dynamic feedback."""
     def __init__(self, cfg, classnames, clip_model):
         super().__init__()
         num_classes = len(classnames)
@@ -129,71 +128,76 @@ class PromptLearner(nn.Module):
         self.name_lens = name_lens
         self.class_token_position = cfg.TRAINER.NLPROMPT.CLASS_TOKEN_POSITION
 
-    def forward(self):
-        ctx = self.ctx
+        # ==========================================
+        # 【审查员新增】：跨模态通信桥梁 Meta-Net
+        # 将池化后的 1024 维 M_enc_pool 压缩映射为 Prompt 扰动
+        self.meta_net = nn.Sequential(
+            nn.Linear(1024, ctx_dim // 4),
+            nn.ReLU(inplace=True),
+            nn.Linear(ctx_dim // 4, self.n_ctx * ctx_dim)
+        )
+        self.meta_net.half() # 强制转换为 fp16 匹配 CLIP 计算环境
+        # ==========================================
+
+    def forward(self, m_enc):
+        # m_enc 张量维度: [B, 1024, 14, 14]
+        B = m_enc.shape[0]
+        
+        # 1. 物理先验压缩 (GAP) -> [B, 1024]
+        m_pool = m_enc.mean(dim=[2, 3]) 
+        
+        # 2. 生成微小扰动 ΔCTX -> [B, n_ctx, dim]
+        # 注意类型转换，匹配 meta_net 的权重类型
+        delta_ctx = self.meta_net(m_pool.type(self.meta_net[0].weight.dtype)) 
+        delta_ctx = delta_ctx.view(B, self.n_ctx, -1) 
+        
+        ctx = self.ctx # 基础 CTX: [n_ctx, dim] 或 [n_cls, n_ctx, dim]
         if ctx.dim() == 2:
-            ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1)
+            ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1) # [n_cls, n_ctx, dim]
 
-        prefix = self.token_prefix
-        suffix = self.token_suffix
+        # 3. 跨模态动态反馈：Dynamic_Prompt = CTX + ΔCTX
+        # 广播机制：ctx 变 [1, n_cls, n_ctx, dim]，delta_ctx 变 [B, 1, n_ctx, dim]
+        # 相加后维度升为 [B, n_cls, n_ctx, dim]
+        ctx_shifted = ctx.unsqueeze(0) + delta_ctx.unsqueeze(1) 
 
+        # 4. 对齐前后缀，维度扩展为 [B, n_cls, 序列长度, dim]
+        prefix = self.token_prefix.unsqueeze(0).expand(B, -1, -1, -1) # [B, n_cls, 1, dim]
+        suffix = self.token_suffix.unsqueeze(0).expand(B, -1, -1, -1) # [B, n_cls, *, dim]
+
+        # 5. 根据位置拼接动态 Prompt
         if self.class_token_position == "end":
-            prompts = torch.cat(
-                [
-                    prefix,  # (n_cls, 1, dim)
-                    ctx,     # (n_cls, n_ctx, dim)
-                    suffix,  # (n_cls, *, dim)
-                ],
-                dim=1,
-            )
-
+            prompts = torch.cat([prefix, ctx_shifted, suffix], dim=2)
+            
         elif self.class_token_position == "middle":
             half_n_ctx = self.n_ctx // 2
             prompts = []
             for i in range(self.n_cls):
                 name_len = self.name_lens[i]
-                prefix_i = prefix[i : i + 1, :, :]
-                class_i = suffix[i : i + 1, :name_len, :]
-                suffix_i = suffix[i : i + 1, name_len:, :]
-                ctx_i_half1 = ctx[i : i + 1, :half_n_ctx, :]
-                ctx_i_half2 = ctx[i : i + 1, half_n_ctx:, :]
-                prompt = torch.cat(
-                    [
-                        prefix_i,     # (1, 1, dim)
-                        ctx_i_half1,  # (1, n_ctx//2, dim)
-                        class_i,      # (1, name_len, dim)
-                        ctx_i_half2,  # (1, n_ctx//2, dim)
-                        suffix_i,     # (1, *, dim)
-                    ],
-                    dim=1,
-                )
+                prefix_i = prefix[:, i : i + 1, :, :]
+                class_i = suffix[:, i : i + 1, :name_len, :]
+                suffix_i = suffix[:, i : i + 1, name_len:, :]
+                ctx_i_half1 = ctx_shifted[:, i : i + 1, :half_n_ctx, :]
+                ctx_i_half2 = ctx_shifted[:, i : i + 1, half_n_ctx:, :]
+                prompt = torch.cat([prefix_i, ctx_i_half1, class_i, ctx_i_half2, suffix_i], dim=2)
                 prompts.append(prompt)
-            prompts = torch.cat(prompts, dim=0)
-
+            prompts = torch.cat(prompts, dim=1) # [B, n_cls, seq_len, dim]
+            
         elif self.class_token_position == "front":
             prompts = []
             for i in range(self.n_cls):
                 name_len = self.name_lens[i]
-                prefix_i = prefix[i : i + 1, :, :]
-                class_i = suffix[i : i + 1, :name_len, :]
-                suffix_i = suffix[i : i + 1, name_len:, :]
-                ctx_i = ctx[i : i + 1, :, :]
-                prompt = torch.cat(
-                    [
-                        prefix_i,  # (1, 1, dim)
-                        class_i,   # (1, name_len, dim)
-                        ctx_i,     # (1, n_ctx, dim)
-                        suffix_i,  # (1, *, dim)
-                    ],
-                    dim=1,
-                )
+                prefix_i = prefix[:, i : i + 1, :, :]
+                class_i = suffix[:, i : i + 1, :name_len, :]
+                suffix_i = suffix[:, i : i + 1, name_len:, :]
+                ctx_i = ctx_shifted[:, i : i + 1, :, :]
+                prompt = torch.cat([prefix_i, class_i, ctx_i, suffix_i], dim=2)
                 prompts.append(prompt)
-            prompts = torch.cat(prompts, dim=0)
-
+            prompts = torch.cat(prompts, dim=1)
+            
         else:
             raise ValueError
 
-        return prompts
+        return prompts # 最终输出张量维度: [B, K, seq_len, dim]
 
 
 class GeneralizedCrossEntropy(nn.Module):
@@ -224,8 +228,9 @@ class GeneralizedCrossEntropy(nn.Module):
         return torch.mean(loss)
 
 
+# 文件路径: trainers/nlprompt.py (局部替换 CustomCLIP)
+
 class CustomCLIP(nn.Module):
-    """CLIP wrapper with a learnable prompt module."""
     def __init__(self, cfg, classnames, clip_model):
         super().__init__()
         self.prompt_learner = PromptLearner(cfg, classnames, clip_model)
@@ -235,18 +240,41 @@ class CustomCLIP(nn.Module):
         self.logit_scale = clip_model.logit_scale
         self.dtype = clip_model.dtype
 
-    def forward(self, images):
-        image_features = self.image_encoder(images.type(self.dtype))
+    # 【审查员修正】：加入 mask 参数，提供默认值 None
+    def forward(self, images, masks=None):
+        # ==========================================
+        # 1. 视觉支路：提取视觉特征 V 与掩码特征 m_enc
+        # 注意：这里的 image_encoder 在第二阶段已经被我们修改为了返回两个值
+        if masks is not None:
+            image_features, m_enc = self.image_encoder(images.type(self.dtype), mask=masks)
+        else:
+            # 兼容普通推理或未提供掩码的情况
+            image_features = self.image_encoder(images.type(self.dtype))
+            m_enc = torch.zeros(images.shape[0], 1024, 14, 14, device=images.device, dtype=self.dtype)
+        
+        # 2. 文本支路：生成动态文本特征 T
+        prompts = self.prompt_learner(m_enc) # [B, K, seq_len, dim]
+        
+        # 将 B 和 K 压平，喂给冻结的文本编码器
+        B, K, seq_len, dim = prompts.shape
+        prompts_flat = prompts.view(B * K, seq_len, dim)
+        
+        tokenized_prompts_flat = self.tokenized_prompts.unsqueeze(0).expand(B, -1, -1).reshape(B * K, -1)
+        
+        text_features = self.text_encoder(prompts_flat, tokenized_prompts_flat) # [B*K, 1024]
+        text_features = text_features.view(B, K, -1) # 恢复张量维度: [B, K, 1024]
 
-        prompts = self.prompt_learner()
-        tokenized_prompts = self.tokenized_prompts
-        text_features = self.text_encoder(prompts, tokenized_prompts)
-
+        # ==========================================
+        # 3. 第四阶段前置：多模态对齐 (Cross-Modal Alignment)
         image_features = image_features / image_features.norm(dim=-1, keepdim=True)
-        text_features = text_features / text_features.norm(dim=-1, keepdim=True)
+        image_features = image_features.unsqueeze(1) # [B, 1, 1024]
+
+        text_features = text_features / text_features.norm(dim=-1, keepdim=True) # [B, K, 1024]
 
         logit_scale = self.logit_scale.exp()
-        logits = logit_scale * image_features @ text_features.t()
+        
+        # 【致命修正】：废弃常规矩阵乘法 @，使用广播机制和 sum(dim=-1) 完成 3D 张量的点积
+        logits = logit_scale * (image_features * text_features).sum(dim=-1) # 输出张量维度: [B, K]
 
         return logits
 
@@ -269,6 +297,8 @@ class NLPrompt(TrainerX):
     def check_cfg(self, cfg):
         assert cfg.TRAINER.NLPROMPT.PREC in ["fp16", "fp32", "amp"]
 
+    # 文件路径: trainers/nlprompt.py (局部替换 NLPrompt.build_model)
+
     def build_model(self):
         cfg = self.cfg
         classnames = self.dm.dataset.classnames
@@ -283,50 +313,145 @@ class NLPrompt(TrainerX):
         print("Building custom CLIP")
         self.model = CustomCLIP(cfg, classnames, clip_model)
 
-        print("Turning off gradients in both the image and the text encoder")
+        # ==========================================
+        # 【审查员修正 1：精准梯度解锁】
+        print("Turning off gradients in CLIP backbone, but unlocking PromptLearner, MaskEncoder, and SAVM.")
         for name, param in self.model.named_parameters():
-            if "prompt_learner" not in name:
+            # 只有包含这三个关键词的参数才允许计算梯度
+            if "prompt_learner" in name or "mask_encoder" in name or "savm" in name:
+                param.requires_grad_(True)
+            else:
                 param.requires_grad_(False)
+        # ==========================================
 
         if cfg.MODEL.INIT_WEIGHTS:
             load_pretrained_weights(self.model.prompt_learner, cfg.MODEL.INIT_WEIGHTS)
 
         self.model.to(self.device)
-        # NOTE: only give prompt_learner to the optimizer
-        self.optim = build_optimizer(self.model.prompt_learner, cfg.OPTIM)
+
+        # ==========================================
+        # 【审查员修正 2：修复优化器致盲与轻量化保存】
+        # 将所有需要计算梯度的模块打包成 ModuleList
+        self.trainable_modules = nn.ModuleList([
+            self.model.prompt_learner,
+            self.model.image_encoder.mask_encoder,
+            self.model.image_encoder.savm
+        ])
+
+        # 将打包后的模块喂给优化器
+        self.optim = build_optimizer(self.trainable_modules, cfg.OPTIM)
         self.sched = build_lr_scheduler(self.optim, cfg.OPTIM)
-        self.register_model("prompt_learner", self.model.prompt_learner, self.optim, self.sched)
+        
+        # 将 trainable_modules 注册到 Dassl 引擎
+        # 这样在保存模型（save_model）时，只会保存这极少量的微调参数，避免保存几十GB的冗余CLIP主干
+        self.register_model("trainable_modules", self.trainable_modules, self.optim, self.sched)
+        # ==========================================
 
         self.scaler = GradScaler() if cfg.TRAINER.NLPROMPT.PREC == "amp" else None
 
-        # Note that multi-gpu training could be slow because CLIP's size is
-        # big, which slows down the copy operation in DataParallel
-        # device_count = torch.cuda.device_count()
-        # if device_count > 1:
-        #     print(f"Multiple GPUs detected (n_gpus={device_count}), use all of them!")
-        #     self.model = nn.DataParallel(self.model)
+    # 文件路径: trainers/nlprompt.py (局部替换 NLPrompt._forward_backward)
 
     def _forward_backward(self, batch, loss_fn, loss_key, acc_key):
-        images, labels, _ = self.parse_batch_train(batch)
+        # 1. 提取包含掩码在内的完整数据流
+        images, masks, labels, _ = self.parse_batch_train(batch)
         prec = self.cfg.TRAINER.NLPROMPT.PREC
+        
+        # 预热期控制：前 5 个 epoch 只使用基础交叉熵，建立初步特征空间
+        WARMUP_EPOCHS = 5
+        # 动态抗噪置信度阈值
+        CONFIDENCE_THRESHOLD = 0.8  
+        
+        # 定义动态计算 Loss 的闭包函数
+        def compute_dynamic_loss(logits, labels):
+            # 如果还在预热期，直接返回常规 loss_fn (CE 或默认 GCE)
+            if self.epoch < WARMUP_EPOCHS:
+                return loss_fn(logits, labels)
+            
+            # ==========================================
+            # 【第四阶段】：置信度校验 (Confidence Check)
+            probs = F.softmax(logits, dim=1)
+            max_probs, pred_classes = torch.max(probs, dim=1) # 获取最大概率和预测类别
+            
+            # 区分干净样本与噪声样本的 Mask
+            # 判定条件：模型预测类别 == 给定标签 且 置信度 > 阈值
+            is_clean = (pred_classes == labels) & (max_probs > CONFIDENCE_THRESHOLD)
+            is_noisy = ~is_clean
+            # ==========================================
 
+            # ==========================================
+            # 【第五阶段】：动态 GCE 损失计算
+            # 基础 GCE 公式: (1 - p^q) / q
+            p_gt = probs[torch.arange(probs.shape[0]), labels] + 1e-6
+            
+            # 对干净样本：q 趋近于 0 (退化为标准 CrossEntropy, 专注细节学习)
+            q_clean = 0.001
+            loss_clean = (1 - p_gt[is_clean] ** q_clean) / q_clean
+            
+            # 对噪声样本：q 设置为 0.7 (开启强悍的抗噪鲁棒性惩罚)
+            q_noisy = 0.7
+            loss_noisy = (1 - p_gt[is_noisy] ** q_noisy) / q_noisy
+            
+            # 拼接并计算 Batch 平均 Loss
+            total_loss_elements = torch.cat([loss_clean, loss_noisy])
+            
+            # 防御性编程：防止 batch 为空导致 NaN
+            if total_loss_elements.numel() > 0:
+                return total_loss_elements.mean()
+            else:
+                return loss_fn(logits, labels) # Fallback
+            # ==========================================
+
+        # 2. 执行前向与动态反向传播
         if prec == "amp":
             with autocast():
-                logits = self.model(images)
-                loss = loss_fn(logits, labels)
+                logits = self.model(images, masks=masks) 
+                # 调用我们刚刚写的动态抗噪 Loss
+                loss = compute_dynamic_loss(logits, labels)
+                
             self.optim.zero_grad()
             self.scaler.scale(loss).backward()
             self.scaler.step(self.optim)
             self.scaler.update()
         else:
-            logits = self.model(images)
-            loss = loss_fn(logits, labels)
+            logits = self.model(images, masks=masks)
+            loss = compute_dynamic_loss(logits, labels)
             self.model_backward_and_update(loss)
 
         return {
             loss_key: loss.item(),
             acc_key: compute_accuracy(logits, labels)[0].item(),
         }
+    # 文件路径: trainers/nlprompt.py (在 NLPrompt 类中新增/覆盖以下方法)
+
+    # ==========================================
+    # 【审查员修正】：修复测试集/验证集物理先验丢失问题
+    def parse_batch_test(self, batch):
+        """
+        重写测试期数据解析。为了兼容 Dassl 引擎的 `input, label = ...` 解包逻辑，
+        我们将 img 和 mask 打包在一个字典里伪装成单一的 'input'。
+        """
+        images = batch["img"].to(self.device)
+        labels = batch["label"].to(self.device)
+        masks = batch["mask"].to(self.device) # 提取并上 GPU
+
+        # 将双模态特征打包
+        input_dict = {
+            "img": images,
+            "mask": masks
+        }
+        
+        return input_dict, labels
+
+    def model_inference(self, input):
+        """
+        重写模型推理。从打包的 input_dict 中解构出双模态数据，喂给 CustomCLIP。
+        """
+        images = input["img"]
+        masks = input["mask"]
+        
+        # 激活验证/测试期的物理先验网络！
+        return self.model(images, masks=masks)
+    # ==========================================
 
     def forward_backward_ce(self, batch):
         return self._forward_backward(
@@ -348,10 +473,18 @@ class NLPrompt(TrainerX):
         images = batch["img"]
         labels = batch["label"]
         gt_labels = batch["gttarget"]
+        
+        # ==========================================
+        # 【审查员修正】：提取物理先验掩码
+        masks = batch["mask"] 
+        # ==========================================
+        
         images = images.to(self.device)
         labels = labels.to(self.device)
         gt_labels = gt_labels.to(self.device)
-        return images, labels, gt_labels
+        masks = masks.to(self.device) # 送入 GPU
+        
+        return images, masks, labels, gt_labels
 
     def load_model(self, directory, epoch=None):
         if not directory:

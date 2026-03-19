@@ -194,15 +194,21 @@ class DataManager:
 
 
 class DatasetWrapper(TorchDataset):
-
     def __init__(self, cfg, data_source, transform=None, is_train=False):
+        # ... (保留你原有的 self.cfg = cfg 到 self.return_img0 = cfg.DATALOADER.RETURN_IMG0)
         self.cfg = cfg
         self.data_source = data_source
-        self.transform = transform  # accept list (tuple) as input
+        self.transform = transform 
         self.is_train = is_train
-        # Augmenting an image K>1 times is only allowed during training
         self.k_tfm = cfg.DATALOADER.K_TRANSFORMS if is_train else 1
         self.return_img0 = cfg.DATALOADER.RETURN_IMG0
+
+        # === 【新增】：定义绝对确定性的 Mask Transform ===
+        interp_mode = INTERPOLATION_MODES[cfg.INPUT.INTERPOLATION]
+        self.mask_transform = T.Compose([
+            T.Resize(cfg.INPUT.SIZE, interpolation=interp_mode),
+            T.ToTensor()
+        ])
 
         # add noise
         if cfg.DATASET.NOISE_LABEL == True:
@@ -280,33 +286,47 @@ class DatasetWrapper(TorchDataset):
     def __getitem__(self, idx):
         item = self.data_source[idx]
 
+        # 考虑到 getattr 避免你在 is_train=False 时未生成 target 导致报错
         output = {
             "label": item.label,
             "domain": item.domain,
-            "target": item.target,
-            "gttarget": item.gttarget,
+            "target": getattr(item, 'target', item.label), 
+            "gttarget": getattr(item, 'gttarget', item.label),
             "impath": item.impath,
             "index": idx
         }
 
+        # 1. 读取原始图像 [H, W, 3]
         img0 = read_image(item.impath)
 
+        # 2. 读取物理掩码 Mask_cfar [H, W]
+        import os
+        from PIL import Image
+        mask_path = item.impath.replace("mstar-224", "CFARMASK4")
+        base_name, _ = os.path.splitext(mask_path)
+        mask_path = base_name + ".png"
+
+        if not os.path.exists(mask_path):
+            raise FileNotFoundError(f"[NLPrompt 致命错误] 未找到对应的 CFAR 掩码文件: {mask_path}")
+        mask0 = Image.open(mask_path).convert("L") # 单通道读取
+
+        # 3. 施加数据变换 (当前 transform 中空间随机性已被全部抹除)
         if self.transform is not None:
             if isinstance(self.transform, (list, tuple)):
                 for i, tfm in enumerate(self.transform):
                     img = self._transform_image(tfm, img0)
-                    keyname = "img"
-                    if (i + 1) > 1:
-                        keyname += str(i + 1)
-                    output[keyname] = img
+                    keyname = "img" if i == 0 else f"img{i + 1}"
+                    output[keyname] = img # DataLoader 聚合后为: [B, 3, 224, 224]
             else:
-                img = self._transform_image(self.transform, img0)
-                output["img"] = img
+                output["img"] = self._transform_image(self.transform, img0) # [B, 3, 224, 224]
         else:
             output["img"] = img0
 
+        # 4. 施加掩码变换并打包入字典
+        output["mask"] = self.mask_transform(mask0) # DataLoader 聚合后为: [B, 1, 224, 224]
+
         if self.return_img0:
-            output["img0"] = self.to_tensor(img0)  # without any augmentation
+            output["img0"] = self.to_tensor(img0)  
 
         return output
 

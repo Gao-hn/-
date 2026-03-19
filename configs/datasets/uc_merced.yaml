@@ -1,0 +1,23 @@
+# 数据集基础配置
+DATASET:
+  NAME: "UCMerced"
+  # 必须指向 AutoDL 的数据盘路径
+  ROOT: "/autodl-tmp/UCMerced_LandUse_RGB_PNG" 
+  SOURCE_DOMAINS: ["sun_area"] # 这里的名称需对应代码中的类名
+  TARGET_DOMAINS: ["sun_area"]
+  
+# 训练参数（适配 NLPrompt 和 CLIP）
+INPUT:
+  SIZE: (224, 224) # CLIP (ResNet-50/ViT) 的标准输入尺寸
+  INTERPOLATION: "bicubic"
+  PIXEL_MEAN: [0.48145466, 0.4578275, 0.40821073] # CLIP 专用均值
+  PIXEL_STD: [0.26862954, 0.26130258, 0.27577711] # CLIP 专用标准差
+  TRANSFORMS: ["random_resized_crop", "random_flip", "normalize"]
+
+# 任务类别信息
+DATALOADER:
+  TRAIN_X:
+    BATCH_SIZE: 32
+  TEST:
+    BATCH_SIZE: 100
+  NUM_WORKERS: 8 # AutoDL 的多核 CPU 可以设大一点加速读取
